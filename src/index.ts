@@ -31,7 +31,7 @@
 //   Every command key needs a second press within 3 s.
 
 import { randomBytes } from 'node:crypto';
-import { defineModule, type Ctx, type KeySetParams } from '@rcs/module-sdk';
+import { defineModule, type Ctx, type KeySetParams, type RackObject } from '@rcs/module-sdk';
 import { DEFAULT_PORT } from './pixera/client.js';
 import { check, describe } from './pixera/control.js';
 import { ControlError, Monitor, type DirectorConfig, type MonitorEvent } from './monitor.js';
@@ -144,6 +144,9 @@ interface Runtime {
   scanning: boolean;
   found: Found[];
   drawTimer: NodeJS.Timeout | null;
+  /** The rack objects as last sent (JSON; '[]' at start, so nothing goes until there is something to show), and whether a failed send has been logged. */
+  rack: string;
+  rackWarned: boolean;
 }
 let rt: Runtime | null = null;
 
@@ -192,6 +195,33 @@ function servers(): Server[] {
       .sort((a, b) => (a.role === b.role ? 0 : a.role === 'director' ? -1 : 1))
       .map((s) => ({ director: d, system: s, severity: d.reachable ? systemSeverity(d.alerts, s.key) : d.severity }))
   );
+}
+
+/**
+ * What the rack lights show: every director machine and every player, coloured by its worst alert. A director
+ * is left out until its first poll has answered or failed. Limits are the controller's (protocol limits.ts).
+ */
+export function rackObjects(list: DirectorView[]): RackObject[] {
+  const out: RackObject[] = [];
+  const add = (id: string, label: string, s: Severity) => {
+    id = id.slice(0, 64);
+    // A player in two directors' projects is one machine: the first director's view of it wins.
+    if (out.some((o) => o.id === id)) return;
+    out.push({ id, label: short(label, 40), status: s === 'critical' || s === 'warning' ? s : 'good' });
+  };
+  for (const d of list) {
+    if (!d.reachable && !d.missedPolls) continue;
+    // The director's own live system is the same machine as the director, so its alerts go on the director.
+    // The config id keeps the operator's placement while the director is down and across restarts.
+    const own = new Set(d.systems.filter((s) => s.role === 'director').map((s) => s.key));
+    add(`director-${d.id}`, d.name, worstSeverity(d.alerts.filter((a) => !a.system || own.has(a.system)).map((a) => a.severity)));
+    for (const s of d.systems) {
+      if (s.role === 'director') continue;
+      // While the director does not answer, its players keep their last entries but their state is unknown.
+      add(s.mac || `${d.id}/${s.key}`, s.name, d.reachable ? systemSeverity(d.alerts, s.key) : 'warning');
+    }
+  }
+  return out.slice(0, 64);
 }
 
 function currentServer(ctx: C): Server | undefined {
@@ -393,8 +423,28 @@ function soon(ctx: C): void {
     if (!rt) return;
     rt.drawTimer = null;
     quiet(reportStatus(ctx));
+    quiet(reportRack(ctx));
     quiet(draw(ctx));
   }, 120);
+}
+
+/** Sends the rack objects when they change. Controllers before 0.27.0 have no ctx.rack. */
+async function reportRack(ctx: C): Promise<void> {
+  if (!rt) return;
+  const r = rt;
+  const list = rackObjects(directors());
+  const json = JSON.stringify(list);
+  if (json === r.rack) return;
+  // Kept even if the send fails, so a failure is retried on the next change rather than on every poll.
+  r.rack = json;
+  try {
+    await ctx.rack?.set(list);
+    r.rackWarned = false;
+  } catch (e) {
+    if (r.rackWarned) return;
+    r.rackWarned = true;
+    await ctx.log('warning', `Rack lights not updated: ${(e as Error).message}`);
+  }
 }
 
 async function reportStatus(ctx: C): Promise<void> {
@@ -693,7 +743,7 @@ export default defineModule<State, Config>({
     if (rt) rt.monitor.stop();
     const c = cfg(ctx);
     const monitor = new Monitor({ pollIntervalMs: pollMs(), requestTimeoutMs: timeoutMs(), thresholds: c.thresholds ?? DEFAULT_THRESHOLDS });
-    const r: Runtime = (rt = { monitor, view: 'overview', sysPage: 0, outPage: 0, armed: null, scanning: false, found: [], drawTimer: null });
+    const r: Runtime = (rt = { monitor, view: 'overview', sysPage: 0, outPage: 0, armed: null, scanning: false, found: [], drawTimer: null, rack: '[]', rackWarned: false });
     await ctx.state.init({ director: '', system: '', output: '' });
     await ctx.strip.set([
       { id: 'overview', label: 'Servers', icon: 'assets/overview.svg' },
