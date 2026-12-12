@@ -3,8 +3,9 @@
 // on), labelling, alerts, the keys and the web view's messages.
 import { startTestModule, type TestModule } from '@rcs/module-sdk/testing';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import mod, { KEY, type Config, type State } from '../src/index.js';
-import { DEFAULT_THRESHOLDS } from '../src/rules.js';
+import mod, { KEY, rackObjects, type Config, type State } from '../src/index.js';
+import { DEFAULT_THRESHOLDS, evaluate } from '../src/rules.js';
+import type { DirectorView, SystemView } from '../src/shared.js';
 import { PixeraSimulator, type PixeraSimOptions } from '../src/sim/pixera.js';
 
 let sim: TestModule<State, Config> | null = null;
@@ -313,5 +314,86 @@ describe('a larger Stream Deck', () => {
     expect(sim!.keys[KEY.ALERTS]).toMatchObject({ label: 'ALERTS' });
     expect(sim!.keys[KEY.OUT[0]]).toMatchObject({ label: 'LED MAIN L' });
     expect(sim!.keys[KEY.ALL_BLACKOUT]).toMatchObject({ label: 'BLACKOUT' });
+  });
+});
+
+describe('rack lights', () => {
+  const sys = (name: string, ip: string, o: Partial<SystemView> = {}): SystemView => ({ key: ip, handle: 1, name, ip, mac: '', state: 'Engine Opened', role: 'player', connected: true, outputs: [], perf: [], renderFps: null, gpuTemp: null, cpuLoad: null, gpuLoad: null, ...o });
+  // A director view with its alerts from the module's own rules.
+  const view = (o: Partial<DirectorView>): DirectorView => {
+    const v = { id: '00000001', host: '10.0.0.1', port: 1400, name: 'Main Show', reachable: true, lastSeen: 1, missedPolls: 0, systems: [], timelines: [], ...o };
+    return { ...v, ...evaluate(v, DEFAULT_THRESHOLDS, [], 0) };
+  };
+  const down = (v: DirectorView, missedPolls: number) => view({ ...v, reachable: false, missedPolls });
+
+  it('leaves a director out until its first poll, then follows the reach alert', () => {
+    const never = view({ reachable: false, lastSeen: undefined, name: '10.0.0.1' });
+    expect(never.severity).toBe('unknown');
+    expect(rackObjects([never])).toEqual([]);
+    expect(rackObjects([down(never, 1)])).toEqual([{ id: 'director-00000001', label: '10.0.0.1', status: 'warning' }]);
+    expect(rackObjects([down(never, 3)])).toEqual([{ id: 'director-00000001', label: '10.0.0.1', status: 'critical' }]);
+  });
+
+  it('folds the director machine into the director object and keys players by MAC, else director and key', () => {
+    const v = view({
+      testPattern: false,
+      systems: [
+        sys('Director', '10.0.0.1', { role: 'director', mac: '00:1B:21:00:00:01', gpuTemp: 95 }),
+        sys('Player 1', '10.0.0.11', { mac: '00:1B:21:00:00:02', gpuTemp: 85 }),
+        sys('Player 2', '10.0.0.12')
+      ]
+    });
+    const list = rackObjects([v]);
+    expect(list).toEqual([
+      { id: 'director-00000001', label: 'Main Show', status: 'critical' },
+      { id: '00:1B:21:00:00:02', label: 'Player 1', status: 'warning' },
+      { id: '00000001/10.0.0.12', label: 'Player 2', status: 'good' }
+    ]);
+    expect(list.some((o) => 'units' in o)).toBe(false);
+    // Director-level alerts (the test pattern) go on the director too.
+    expect(rackObjects([view({ testPattern: true, systems: [sys('Director', '10.0.0.1', { role: 'director' })] })])).toEqual([{ id: 'director-00000001', label: 'Main Show', status: 'warning' }]);
+    // While the director does not answer, its players keep their entries as warnings.
+    expect(rackObjects([down(v, 1)]).map((o) => [o.id, o.status])).toEqual([
+      ['director-00000001', 'warning'],
+      ['00:1B:21:00:00:02', 'warning'],
+      ['00000001/10.0.0.12', 'warning']
+    ]);
+  });
+
+  it('keeps to the controller limits: labels, ids, repeats and the list length', () => {
+    const long = 'x'.repeat(80);
+    const many = Array.from({ length: 70 }, (_, i) => sys(`Player ${i}`, `10.0.1.${i}`, { mac: `mac-${i}` }));
+    const list = rackObjects([
+      view({ name: 'A very long director name that runs over forty', systems: [sys(long, long), sys('Twin', '10.0.0.5', { mac: 'twin' })] }),
+      view({ id: '00000002', systems: [sys('Twin', '10.0.0.5', { mac: 'twin' }), ...many] })
+    ]);
+    expect(list).toHaveLength(64);
+    expect(list[0]!.label).toBe('A very long director name that runs over');
+    expect(list[1]).toMatchObject({ id: `00000001/${long}`.slice(0, 64), label: 'x'.repeat(40) });
+    expect(list.filter((o) => o.id === 'twin')).toHaveLength(1);
+  });
+
+  it('reports the simulated servers through the controller, only when they change', async () => {
+    const { p, port } = await director();
+    await start([entry('00000001', port)]);
+    await until(() => sim!.rack.length === 3, 3000, 'for the rack objects');
+    expect(sim!.rack).toEqual([
+      { id: 'director-00000001', label: 'Main Show', status: 'good' },
+      { id: '00:1B:21:3A:00:02', label: 'Player 1', status: 'good' },
+      { id: '00:1B:21:3A:00:03', label: 'Player 2', status: 'good' }
+    ]);
+    // The fake controller keeps a new list on every set: the same one means nothing was sent.
+    const sent = sim!.rack;
+    await new Promise((r) => setTimeout(r, 500));
+    expect(sim!.rack).toBe(sent);
+    p.scenario = 'player-lost';
+    await until(() => sim!.rack[2]?.status === 'critical', 3000, 'for the lost player');
+    await p.close();
+    await until(() => sim!.rack[1]?.status === 'warning', 3000, 'for the drop');
+    expect(sim!.rack.map((o) => o.status)).toEqual([expect.stringMatching(/warning|critical/), 'warning', 'warning']);
+    await until(() => sim!.rack[0]?.status === 'critical', 3000, 'for the director to turn critical');
+    expect(sim!.rack.map((o) => o.id)).toEqual(['director-00000001', '00:1B:21:3A:00:02', '00:1B:21:3A:00:03']);
+    expect(sim!.logs.some((l) => /rack/i.test(l.text))).toBe(false);
+    expect(p.writes).toEqual([]);
   });
 });

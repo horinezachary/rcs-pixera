@@ -15,6 +15,7 @@ pattern and an engine restart for a player.
 - **Timeline**: every timeline of every director, playing first, with its timecode and frame rate.
 - **Alerts**: every active alert, worst first, and the event log since the module started.
 - **Setup**: directors by address and API port, found by **Scan network**, Allow controls and the alert limits.
+- **Rack lights** (controller 0.27.0 or later): every director and player is a rack object, lit by its worst alert.
 
 On a taller touchscreen (1920×1080) the Servers cards take the full height (one row up to three
 servers, then two and three rows) and add each server's outputs with format, state, blackout and what
